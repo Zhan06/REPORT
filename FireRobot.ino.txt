@@ -1,0 +1,190 @@
+#include <BluetoothSerial.h>
+BluetoothSerial SerialBT;
+
+/* ================= L298N ================= */
+#define IN1 26
+#define IN2 27
+#define IN3 14
+#define IN4 12
+
+/* ================= PUMP / ALERT ================= */
+#define PUMP_PIN   4
+#define LED_PIN    21
+#define BUZZER_PIN 22
+
+/* ================= ULTRASONIC ================= */
+#define TRIG_PIN 19
+#define ECHO_PIN 18
+
+/* ================= FLAME SENSORS ================= */
+// Физически: левый→GPIO16, центр→GPIO4, правый→GPIO17
+// Ваши KY-026: HIGH = огонь, LOW = нет огня
+#define FLAME_LEFT   5
+#define FLAME_CENTER 17
+#define FLAME_RIGHT 16
+
+/* ================= НАСТРОЙКИ ================= */
+#define STOP_DISTANCE 25  // см
+
+// Скорость моторов: 0=стоп, 255=макс
+// Подберите значение под себя:
+//   80-100  = медленно
+//   120-150 = средне
+//   180-220 = быстро
+int motorSpeed = 100;
+int turnSpeed  = 120;
+
+bool pumpActive = false;
+
+
+/* ================= МОТОРЫ ================= */
+void stopMotors() {
+  analogWrite(IN1, 0); analogWrite(IN2, 0);
+  analogWrite(IN3, 0); analogWrite(IN4, 0);
+}
+void moveForward() {
+  analogWrite(IN1, motorSpeed); analogWrite(IN2, 0);
+  analogWrite(IN3, motorSpeed); analogWrite(IN4, 0);
+}
+void moveBackward() {
+  analogWrite(IN1, 0); analogWrite(IN2, motorSpeed);
+  analogWrite(IN3, 0); analogWrite(IN4, motorSpeed);
+}
+void turnLeft() {
+  analogWrite(IN1, turnSpeed); analogWrite(IN2, 0);
+  analogWrite(IN3, 0);         analogWrite(IN4, turnSpeed);
+}
+void turnRight() {
+  analogWrite(IN1, 0);         analogWrite(IN2, turnSpeed);
+  analogWrite(IN3, turnSpeed); analogWrite(IN4, 0);
+}
+
+
+/* ================= ДАЛЬНОМЕР ================= */
+long getDistance() {
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, HIGH);
+  long dur = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (dur == 0) return 999;
+  return dur * 0.034 / 2;
+}
+
+/* ================= ПОМПА ================= */
+void pumpOn() {
+  if (!pumpActive) {
+    digitalWrite(PUMP_PIN, HIGH);
+    digitalWrite(LED_PIN, HIGH);
+    digitalWrite(BUZZER_PIN, HIGH);
+    pumpActive = true;
+  }
+}
+void pumpOff() {
+  if (pumpActive) {
+    digitalWrite(PUMP_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+    digitalWrite(BUZZER_PIN, LOW);
+    pumpActive = false;
+  }
+}
+
+
+/* ================= SETUP ================= */
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(PUMP_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+  pinMode(FLAME_LEFT,   INPUT);
+  pinMode(FLAME_CENTER, INPUT);
+  pinMode(FLAME_RIGHT,  INPUT);
+
+  digitalWrite(PUMP_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+  stopMotors();
+
+  SerialBT.begin("FireRobot");
+
+  Serial.println("=== FIRE ROBOT ===");
+  Serial.println("L=GPIO16  C=GPIO4  R=GPIO17");
+  Serial.println("HIGH=огонь  LOW=нет огня");
+  Serial.println();
+}
+
+
+/* ================= LOOP ================= */
+void loop() {
+  // 1. Читаем ВСЕ датчики
+  int rawL = digitalRead(FLAME_LEFT);
+  int rawC = digitalRead(FLAME_CENTER);
+  int rawR = digitalRead(FLAME_RIGHT);
+  long dist = getDistance();
+
+  // HIGH = огонь, LOW = нет огня (наши KY-026 работают так)
+  bool fireL = (rawL == HIGH);
+  bool fireC = (rawC == HIGH);
+  bool fireR = (rawR == HIGH);
+  bool anyFire = fireL  fireC  fireR;
+
+  // 2. Печатаем КАЖДЫЕ 500мс
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint > 500) {
+    lastPrint = millis();
+    Serial.print("L="); Serial.print(rawL);
+    Serial.print(" C="); Serial.print(rawC);
+    Serial.print(" R="); Serial.print(rawR);
+    Serial.print(" Dist="); Serial.print(dist);
+    Serial.print("cm Pump="); Serial.print(pumpActive ? "ON" : "OFF");
+    Serial.print(" -> ");
+
+    if (!anyFire) {
+      Serial.println("НЕТ ОГНЯ (стою)");
+    } else if (fireC && dist > 0 && dist <= STOP_DISTANCE) {
+      Serial.println("БЛИЗКО + ОГОНЬ -> ТУШУ!");
+    } else if (fireC) {
+      Serial.println("ОГОНЬ ПО ЦЕНТРУ -> ВПЕРЁД");
+    } else if (fireL) {
+      Serial.println("ОГОНЬ СЛЕВА -> ПОВОРОТ ВЛЕВО");
+    } else if (fireR) {
+      Serial.println("ОГОНЬ СПРАВА -> ПОВОРОТ ВПРАВО");
+    }
+  }
+
+  // 3. ДЕЙСТВИЕ
+  if (!anyFire) {
+    // Нет огня — стоим, помпа выключена
+    stopMotors();
+    pumpOff();
+  }
+  else if (fireC && dist > 0 && dist <= STOP_DISTANCE) {
+    // Огонь есть И близко к объекту — стоп, включаем помпу
+    stopMotors();
+    pumpOn();
+  }
+  else if (fireC) {
+    // Огонь по центру, далеко — едем вперёд
+    pumpOff();
+    moveForward();
+  }
+  else if (fireL) {
+    // Огонь слева — поворачиваем влево
+    pumpOff();
+    turnLeft();
+  }
+  else if (fireR) {
+    // Огонь справа — поворачиваем вправо
+    pumpOff();
+    turnRight();
+  }
+
+  delay(50);
+}
